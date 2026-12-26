@@ -39,7 +39,7 @@ const DEMO_ROLES: { role: UserRole; icon: React.ComponentType<{ className?: stri
 
 export default function LoginPage() {
   const router = useRouter();
-  const { loginAsDemo, loginWithEmail } = useAuth();
+  const { loginAsDemo, syncSupabaseSession } = useAuth();
   const { showToast } = useToast();
 
   const [email, setEmail] = useState("");
@@ -76,25 +76,34 @@ export default function LoginPage() {
         Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
         Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
 
-      if (hasSupabaseEnv) {
-        const supabase = createClient();
-        const { error } = await supabase.auth.signInWithPassword({
-          email: email.trim(),
-          password,
+      if (!hasSupabaseEnv) {
+        showToast({
+          title: "Supabase not configured",
+          description: "Environment variables for Supabase Auth are missing.",
+          tone: "error",
         });
-        if (error) {
-          showToast({
-            title: "Authentication failed",
-            description: error.message,
-            tone: "error",
-          });
-          setIsSubmitting(false);
-          return;
-        }
+        setIsSubmitting(false);
+        return;
       }
 
-      loginWithEmail(email.trim(), "manager");
-      navigateToDashboard("User");
+      const supabase = createClient();
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+
+      if (error) {
+        showToast({
+          title: "Authentication failed",
+          description: error.message,
+          tone: "error",
+        });
+        setIsSubmitting(false);
+        return;
+      }
+
+      const synced = await syncSupabaseSession();
+      navigateToDashboard(synced ? ROLE_META[synced.role].label : "User");
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unable to sign in.";
       showToast({
