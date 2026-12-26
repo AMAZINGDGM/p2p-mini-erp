@@ -33,6 +33,21 @@ const DEFAULT_SESSION: ActiveSession = {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
+function hasSupabaseEnv(): boolean {
+  return (
+    Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
+    Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY)
+  );
+}
+
+function clearDemoStorage(): void {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 async function fetchProfileSession(userId: string, email: string): Promise<ActiveSession> {
   const supabase = createClient();
   const { data } = await supabase
@@ -72,10 +87,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const syncSupabaseSession = useCallback(async (): Promise<ActiveSession | null> => {
-    const hasSupabaseEnv =
-      Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
-      Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
-    if (!hasSupabaseEnv) return null;
+    if (!hasSupabaseEnv()) return null;
 
     const supabase = createClient();
     const { data } = await supabase.auth.getSession();
@@ -83,30 +95,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!user?.email) return null;
 
     const realSession = await fetchProfileSession(user.id, user.email);
+    clearDemoStorage();
     setSession(realSession);
-    try {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
     return realSession;
   }, []);
 
   useEffect(() => {
     let active = true;
-    const hasSupabaseEnv =
-      Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
-      Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+    const supabaseEnvReady = hasSupabaseEnv();
 
     const init = async () => {
       try {
-        if (hasSupabaseEnv) {
+        if (supabaseEnvReady) {
           const supabase = createClient();
           const { data } = await supabase.auth.getSession();
           const user = data.session?.user;
           if (user?.email) {
             const realSession = await fetchProfileSession(user.id, user.email);
-            if (active) setSession(realSession);
+            if (active) {
+              clearDemoStorage();
+              setSession(realSession);
+            }
             return;
           }
         }
@@ -115,7 +124,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (raw) {
           const parsed = JSON.parse(raw) as ActiveSession;
           if (parsed && parsed.role in ROLE_META && active) {
-            setSession(parsed);
+            setSession({ ...parsed, isDemo: true });
           }
         }
       } catch {
@@ -127,15 +136,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     void init();
 
-    if (!hasSupabaseEnv) return;
+    if (!supabaseEnvReady) return;
     const supabase = createClient();
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, nextSession) => {
+    } = supabase.auth.onAuthStateChange(async (event, nextSession) => {
       if (!active) return;
-      if (nextSession?.user?.email) {
-        const realSession = await fetchProfileSession(nextSession.user.id, nextSession.user.email);
-        if (active) setSession(realSession);
+
+      if (event === "SIGNED_OUT" || !nextSession?.user?.email) {
+        clearDemoStorage();
+        setSession(null);
+        return;
+      }
+
+      const realSession = await fetchProfileSession(
+        nextSession.user.id,
+        nextSession.user.email
+      );
+      if (active) {
+        clearDemoStorage();
+        setSession(realSession);
       }
     });
 
@@ -145,41 +165,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const loginAsDemo = useCallback(
-    (role: UserRole) => {
-      const meta = ROLE_META[role];
-      persistDemo({
-        email: meta.demoEmail,
-        fullName: meta.demoName,
-        role,
-        isDemo: true,
-      });
-    },
-    [persistDemo]
-  );
-
-  const switchRole = useCallback(
-    (role: UserRole) => {
-      const meta = ROLE_META[role];
-      persistDemo({
-        email: meta.demoEmail,
-        fullName: meta.demoName,
-        role,
-        isDemo: true,
-      });
-    },
-    [persistDemo]
-  );
-
-  const logout = useCallback(async () => {
+  const signOutSupabaseQuietly = useCallback(async () => {
+    if (!hasSupabaseEnv()) return;
     try {
       const supabase = createClient();
       await supabase.auth.signOut();
     } catch {
-      // Ignore sign-out errors in demo mode
+      // Ignore sign-out errors when switching to demo
     }
+  }, []);
+
+  const loginAsDemo = useCallback(
+    (role: UserRole) => {
+      void signOutSupabaseQuietly();
+      const meta = ROLE_META[role];
+      persistDemo({
+        email: meta.demoEmail,
+        fullName: meta.demoName,
+        role,
+        isDemo: true,
+      });
+    },
+    [persistDemo, signOutSupabaseQuietly]
+  );
+
+  const switchRole = useCallback(
+    (role: UserRole) => {
+      if (session && !session.isDemo) {
+        return;
+      }
+      void signOutSupabaseQuietly();
+      const meta = ROLE_META[role];
+      persistDemo({
+        email: meta.demoEmail,
+        fullName: meta.demoName,
+        role,
+        isDemo: true,
+      });
+    },
+    [persistDemo, session, signOutSupabaseQuietly]
+  );
+
+  const logout = useCallback(async () => {
+    await signOutSupabaseQuietly();
     persistDemo(null);
-  }, [persistDemo]);
+  }, [persistDemo, signOutSupabaseQuietly]);
 
   return (
     <AuthContext.Provider
